@@ -99,6 +99,10 @@ OPENCODE_TESTED_MAJOR = 1
 DATA_DIR = CREW_HOME / "apps" / APP_NAME / "data"
 BACKUP_DIR = DATA_DIR / "backups"
 ZEN_KEY_FILE = DATA_DIR / "zen.json"
+# The top-level opencode.json model ref that existed before we pointed it at
+# zen/*; restored when the zen key is deleted so a standalone opencode install
+# goes back to the model it used before the preset.
+ZEN_PREV_MODEL_FILE = DATA_DIR / "zen_prev_model.json"
 
 # ---------------------------------------------------------------------------
 # Preset definitions
@@ -510,6 +514,27 @@ def drop_zen_key() -> None:
         pass
 
 
+def save_zen_prev_model(model_ref: str | None) -> None:
+    """Remember a non-zen top-level model ref before we overwrite it."""
+    if not isinstance(model_ref, str) or model_ref.startswith(ZEN_PROVIDER_NAME + "/"):
+        return  # nothing new to remember (already zen, or unset)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write(ZEN_PREV_MODEL_FILE, json.dumps({"model": model_ref}).encode("utf-8"))
+
+
+def load_zen_prev_model() -> str | None:
+    doc = read_json(ZEN_PREV_MODEL_FILE)
+    m = doc.get("model") if isinstance(doc, dict) else None
+    return m if isinstance(m, str) and m else None
+
+
+def drop_zen_prev_model() -> None:
+    try:
+        ZEN_PREV_MODEL_FILE.unlink()
+    except OSError:
+        pass
+
+
 def inject_zen_key(key: str | None) -> bool:
     """Merge ANTHROPIC_AUTH_TOKEN into the Claude CLI settings env block."""
     doc = read_json(CLAUDE_SETTINGS) or {}
@@ -566,6 +591,9 @@ def upsert_zen_provider(model: str, key: str) -> bool:
         providers = doc.get("providers")
         if not isinstance(providers, dict):
             providers = {}
+        # Remember the user's current default model (if it is not already a
+        # zen/* ref) so remove_zen_provider can put it back.
+        save_zen_prev_model(doc.get("model"))
         providers[ZEN_PROVIDER_NAME] = zen_provider_entry(key)
         doc["providers"] = providers
         doc["model"] = f"{ZEN_PROVIDER_NAME}/{model}"
@@ -598,6 +626,10 @@ def remove_zen_provider(stored_key: str | None) -> dict:
         if isinstance(model_ref, str) and model_ref.startswith(ZEN_PROVIDER_NAME + "/"):
             doc.pop("model", None)
             changed = True
+            # Put the user's pre-zen default model back (if we remember one).
+            prev = load_zen_prev_model()
+            if prev:
+                doc["model"] = prev
         if changed:
             write_json(OPENCODE_JSON, doc)
         return {"changed": changed}
@@ -1179,8 +1211,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True, "was_present": False})
             # legacy cleanup first (it compares against the stored key)
             inject_zen_key(None)
-            drop_zen_key()
+            # remove the provider (restores the pre-zen model ref), then drop
+            # the stored key + the remembered model ref
             removed = remove_zen_provider(stored)
+            drop_zen_key()
+            drop_zen_prev_model()
             return self._send(200, {
                 "ok": True,
                 "was_present": True,
