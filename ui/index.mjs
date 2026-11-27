@@ -246,7 +246,7 @@ function cardStyle(active = false) {
   }
 }
 
-function sectionTitle(children) {
+function sectionTitle({ children }) {
   return h(
     "div",
     {
@@ -583,10 +583,10 @@ export default function SISwitchBackendApp() {
         h(
           "div",
           { style: { display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 18 } },
-          h(healthChip("ninfer", checks.ninfer)),
-          h(healthChip("claude CLI", checks.claude_cli)),
-          h(healthChip("aws", checks.aws)),
-          h(healthChip("zen key", checks.zen_key))
+          healthChip("ninfer", checks.ninfer),
+          healthChip("claude CLI", checks.claude_cli),
+          healthChip("aws", checks.aws),
+          healthChip("zen key", checks.zen_key)
         ),
 
       // ---- preset cards --------------------------------------------------
