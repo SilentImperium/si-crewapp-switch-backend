@@ -565,8 +565,9 @@ def aws_profile_info() -> dict:
     creds = home / ".aws" / "credentials"
     cfg = home / ".aws" / "config"
     profiles = set()
-    for path, section_re in ((creds, re.compile(r"^(?!default$).+")),
-                            (cfg, re.compile(r"^profile (.+)$"))):
+    # credentials: every section name IS the profile name.
+    # config: "profile X" sections name X; a bare [default] implies default.
+    for path, is_config in ((creds, False), (cfg, True)):
         if not path.exists():
             continue
         cp = configparser.ConfigParser()
@@ -575,8 +576,14 @@ def aws_profile_info() -> dict:
         except configparser.Error:
             continue
         for s in cp.sections():
-            m = section_re.match(s)
-            profiles.add(s if not m else m.group(1))
+            if is_config:
+                m = re.match(r"^profile (.+)$", s)
+                if m:
+                    profiles.add(m.group(1))
+                elif s == "default":
+                    profiles.add("default")
+            else:
+                profiles.add(s)
     return {
         "credentials_file": creds.exists(),
         "config_file": cfg.exists(),
@@ -795,6 +802,15 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- routes -------------------------------------------------------------
     def do_GET(self):  # noqa: N802
+        try:
+            self._get()
+        except Exception as e:  # noqa: BLE001 - never drop the connection
+            try:
+                self._err(500, f"internal error: {e.__class__.__name__}: {e}")
+            except OSError:
+                pass
+
+    def _get(self) -> None:
         path = self.path.split("?", 1)[0]
         if path == "/health":
             return self._send(200, {"ok": True, "app": APP_NAME})
@@ -814,6 +830,15 @@ class Handler(BaseHTTPRequestHandler):
         return self._err(404, f"no such route: {path}")
 
     def do_POST(self):  # noqa: N802
+        try:
+            self._post()
+        except Exception as e:  # noqa: BLE001 - never drop the connection
+            try:
+                self._err(500, f"internal error: {e.__class__.__name__}: {e}")
+            except OSError:
+                pass
+
+    def _post(self) -> None:
         path = self.path.split("?", 1)[0]
         body = self._body()
         if path == "/api/preview":
@@ -870,6 +895,15 @@ class Handler(BaseHTTPRequestHandler):
         return self._err(404, f"no such route: {path}")
 
     def do_DELETE(self):  # noqa: N802
+        try:
+            self._delete()
+        except Exception as e:  # noqa: BLE001 - never drop the connection
+            try:
+                self._err(500, f"internal error: {e.__class__.__name__}: {e}")
+            except OSError:
+                pass
+
+    def _delete(self) -> None:
         path = self.path.split("?", 1)[0]
         if path == "/api/zen-key":
             if load_zen_key() is None:
