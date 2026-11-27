@@ -96,6 +96,12 @@ const NEON_CSS = `
 .swp-fade-up { animation: swp-fade-up .55s cubic-bezier(.22,1,.36,1) both; }
 .swp-glow-pulse { animation: swp-glow 3.2s ease-in-out infinite; }
 .swp-dot-pulse { animation: swp-dot-pulse 1.6s ease-in-out infinite; }
+@keyframes swp-flash {
+  0%   { box-shadow: 0 0 0 rgba(52,211,153,0); }
+  30%  { box-shadow: 0 0 34px rgba(52,211,153,.65), inset 0 0 22px rgba(52,211,153,.15); }
+  100% { box-shadow: 0 0 22px rgba(52,211,153,.35), inset 0 0 16px rgba(52,211,153,.08); }
+}
+.swp-flash { animation: swp-flash 1.3s ease-out both; }
 @media (prefers-reduced-motion: reduce) {
   .swp-fade-up, .swp-glow-pulse, .swp-dot-pulse { animation: none !important; }
   .swp-card, .swp-btn, .swp-input { transition: none !important; }
@@ -318,6 +324,7 @@ export default function SISwitchBackendApp() {
   const [busy, setBusy] = useState(false)
   const [restoring, setRestoring] = useState(null)
   const [result, setResult] = useState(null)
+  const [flashId, setFlashId] = useState(null)
   const [loadErr, setLoadErr] = useState(null)
   const previewTimer = useRef(null)
 
@@ -346,10 +353,15 @@ export default function SISwitchBackendApp() {
       const next = { ...prev }
       if (!next["claude-local"])
         next["claude-local"] = {
-          base_url: env.ANTHROPIC_BASE_URL || "http://127.0.0.1:1234",
+          base_url: env.ANTHROPIC_BASE_URL || (checks.ninfer && checks.ninfer.url) || "http://127.0.0.1:1234",
           model: env.ANTHROPIC_MODEL || "qwen/qwen3.8-27b",
         }
-      if (!next["claude-aws"]) next["claude-aws"] = { region: "us-east-1", profile: "default", model: "anthropic.claude-sonnet-4-5-20250929-v1:0" }
+      if (!next["claude-aws"])
+        next["claude-aws"] = {
+          region: "us-east-1",
+          profile: (checks.aws && checks.aws.profiles && checks.aws.profiles[0]) || "default",
+          model: "anthropic.claude-sonnet-4-5-20250929-v1:0",
+        }
       const zenRef = checks && checks.zen_key && checks.zen_key.model_ref
       if (!next["opencode-zen"])
         next["opencode-zen"] = {
@@ -379,19 +391,30 @@ export default function SISwitchBackendApp() {
     return () => previewTimer.current && clearTimeout(previewTimer.current)
   }, [selected, opts])
 
-  const doApply = async () => {
-    if (!selected) return
+  const doApplyPreset = async (id) => {
+    if (!id) return
     setBusy(true)
     setResult(null)
+    setFlashId(id)
     try {
-      const res = await applySwitch(selected, opts[selected] || {})
+      const res = await applySwitch(id, opts[id] || {})
       setResult({ ok: true, msg: res.note, backup: res.backup })
+      setSelected(null)
       await refresh()
     } catch (e) {
       setResult({ ok: false, msg: e.message })
     } finally {
       setBusy(false)
+      setTimeout(() => setFlashId(null), 1400)
     }
+  }
+
+  const doApply = () => doApplyPreset(selected)
+
+  const doUndo = async () => {
+    const b = state && state.backups && state.backups[0]
+    if (!b) return
+    await doRestore(b.id)
   }
 
   const doRestore = async (id) => {
@@ -468,6 +491,19 @@ export default function SISwitchBackendApp() {
             { tone: "#34d399", title: gw.hot_reload },
             h(Activity, { size: 11 }),
             "gateway live · hot-reload ~2s"
+          ),
+        state && (state.backups || []).length > 0 &&
+          h(
+            Button,
+            {
+              kind: "ghost",
+              small: true,
+              onClick: doUndo,
+              disabled: restoring !== null,
+              title: "restore the most recent backup (undo the last switch)",
+            },
+            h(RotateCcw, { size: 13 }),
+            restoring ? "restoring…" : "undo last"
           )
       ),
 
@@ -487,6 +523,47 @@ export default function SISwitchBackendApp() {
           },
           h(XCircle, { size: 16 }),
           `cannot reach the app backend: ${loadErr}`
+        ),
+
+      result &&
+        h(
+          "div",
+          {
+            style: {
+              ...cardStyle(),
+              borderColor: result.ok ? "rgba(52,211,153,.45)" : "rgba(248,113,113,.45)",
+              background: result.ok ? "rgba(52,211,153,.07)" : "rgba(248,113,113,.07)",
+              marginBottom: 16,
+              display: "flex",
+              gap: 8,
+              alignItems: "flex-start",
+              color: result.ok ? "#86efac" : "#fca5a5",
+              fontSize: 12,
+            },
+          },
+          result.ok ? h(CheckCircle2, { size: 15 }) : h(XCircle, { size: 15 }),
+          h(
+            "div",
+            { style: { flex: 1 } },
+            result.msg,
+            result.backup &&
+              h(
+                "div",
+                { style: { fontFamily: MONO, fontSize: 11, color: "#64748b", marginTop: 4 } },
+                `backup ${result.backup.id} · ${Object.entries(result.backup.sizes || {})
+                  .map(([f, n]) => `${f} ${n} B`)
+                  .join(" · ")}`
+              )
+          ),
+          h(
+            "span",
+            {
+              style: { cursor: "pointer", color: "#64748b", fontSize: 13, lineHeight: "14px" },
+              onClick: () => setResult(null),
+              title: "dismiss",
+            },
+            "✕"
+          )
         ),
 
       // ---- current state -------------------------------------------------
@@ -591,7 +668,7 @@ export default function SISwitchBackendApp() {
           healthChip("zen key", checks.zen_key)
         ),
 
-      // ---- preset cards --------------------------------------------------
+      // ---- preset cards (one-click when ready) ---------------------------
       h(
         "div",
         { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(250px, 1fr))", gap: 14, marginBottom: 18 } },
@@ -601,92 +678,89 @@ export default function SISwitchBackendApp() {
           const active = selected === id
           const isCurrent = detected === id
           const o = opts[id] || {}
-          const zenStored = checks.zen_key && checks.zen_key.stored
+          const rd = presetReadiness(id, checks)
+          const chips = valueChips(id, o, checks)
           return h(
             "div",
             {
               key: id,
-              className: `swp-card ${active ? "swp-card-active" : ""}`,
+              className: `swp-card ${active ? "swp-card-active" : ""} ${flashId === id ? "swp-flash" : ""}`,
               style: { ...cardStyle(active), cursor: "pointer" },
-              onClick: () => setSelected(id),
+              onClick: () => (rd.level === "ok" ? doApplyPreset(id) : setSelected(id)),
             },
             h(
               "div",
-              { style: { display: "flex", alignItems: "center", gap: 10, marginBottom: 8 } },
+              { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 6 } },
               h(Icon, { size: 18, style: { color: meta.tone } }),
               h(
                 "div",
                 { style: { fontSize: 14, fontWeight: 700, color: "#e2e8f0", flex: 1 } },
                 presetTitle(id)
               ),
-              isCurrent && h(Chip, { tone: "#34d399" }, "current"),
-              active && h(Chip, { tone: meta.tone }, "selected")
+              h(
+                "span",
+                {
+                  title: rd.note || "ready — click to switch",
+                  style: { display: "inline-flex" },
+                },
+                h(Dot, { tone: RD_TONE[rd.level], pulse: rd.level === "block", size: 8 })
+              ),
+              isCurrent && h(Chip, { tone: "#34d399" }, "current")
             ),
             h(
               "div",
-              { style: { fontSize: 12, color: "#94a3b8", lineHeight: 1.5, marginBottom: 10, minHeight: 54 } },
+              { style: { fontSize: 12, color: "#94a3b8", lineHeight: 1.5, marginBottom: 8, minHeight: 40 } },
               (presets && presets.presets && presets.presets[id] && presets.presets[id].summary) || ""
             ),
-            meta.options.length > 0 &&
+            chips.length > 0 &&
               h(
                 "div",
-                { style: { display: "flex", flexDirection: "column", gap: 8, opacity: active ? 1 : 0.55 } },
-                ...meta.options.map((opt) => {
-                  if (opt.type === "select")
-                    return h(
-                      Field,
-                      { key: opt.key, label: opt.label, hint: opt.hint },
-                      h(
-                        "select",
-                        {
-                          className: "swp-input",
-                          style: { ...inputStyle, cursor: "pointer" },
-                          value: o[opt.key] || (zenModelOptions[0] ? zenModelOptions[0].value : ""),
-                          onChange: (e) => setOpt(id, opt.key, e.target.value),
-                          onClick: (e) => e.stopPropagation(),
-                        },
-                        zenModelOptions.map((m) => h("option", { key: m.value, value: m.value }, m.label))
-                      )
-                    )
-                  if (opt.type === "password")
-                    return h(
-                      Field,
-                      { key: opt.key, label: opt.label, hint: opt.hint },
-                      h(
-                        "div",
-                        { style: { display: "flex", gap: 8, alignItems: "center" } },
-                        h(
-                          "input",
-                          {
-                            className: "swp-input",
-                            style: { ...inputStyle, flex: 1 },
-                            type: "password",
-                            value: o[opt.key] || "",
-                            placeholder: zenStored ? "stored" : "opencode.ai API key",
-                            onChange: (e) => setOpt(id, opt.key, e.target.value),
-                            onClick: (e) => e.stopPropagation(),
-                          }
-                        ),
-                        zenStored && h(KeyRound, { size: 14, style: { color: "#34d399" } })
-                      )
-                    )
-                  return h(
-                    Field,
-                    { key: opt.key, label: opt.label, hint: opt.hint },
-                    h(
-                      "input",
-                      {
-                        className: "swp-input",
-                        style: inputStyle,
-                        value: o[opt.key] || "",
-                        placeholder: presets && presets.defaults ? presets.defaults[dkey(id, opt.key)] : "",
-                        onChange: (e) => setOpt(id, opt.key, e.target.value),
-                        onClick: (e) => e.stopPropagation(),
-                      }
-                    )
-                  )
-                })
+                { style: { display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 8 } },
+                ...chips
+              ),
+            rd.note &&
+              h(
+                "div",
+                {
+                  style: {
+                    fontSize: 11,
+                    color: RD_TONE[rd.level],
+                    marginBottom: 8,
+                    display: "flex",
+                    gap: 6,
+                    alignItems: "flex-start",
+                    lineHeight: 1.4,
+                  },
+                },
+                h(AlertTriangle, { size: 11, style: { marginTop: 2, flexShrink: 0 } }),
+                rd.note
+              ),
+            h(
+              "div",
+              { style: { display: "flex", alignItems: "center", justifyContent: "space-between" } },
+              h(
+                "span",
+                {
+                  style: {
+                    fontSize: 11,
+                    fontWeight: 700,
+                    color: rd.level === "ok" ? "#34d399" : "#64748b",
+                  },
+                },
+                rd.level === "ok" ? "click to switch" : "click to configure"
+              ),
+              h(
+                "span",
+                {
+                  style: { fontSize: 11, fontWeight: 700, color: "#67e8f9", cursor: "pointer" },
+                  onClick: (e) => {
+                    e.stopPropagation()
+                    setSelected(id)
+                  },
+                },
+                "tweak"
               )
+            )
           )
         })
       ),
@@ -702,6 +776,32 @@ export default function SISwitchBackendApp() {
             h(ArrowRight, { size: 14 }),
             selected ? `switch to: ${presetTitle(selected)}` : "preview"
           ),
+          selected &&
+            optionFields(
+              selected,
+              PRESET_META[selected],
+              opts[selected] || {},
+              setOpt,
+              zenModelOptions,
+              presets && presets.defaults,
+              checks.zen_key && checks.zen_key.stored
+            ),
+          selected && presetReadiness(selected, checks).note &&
+            h(
+              "div",
+              {
+                style: {
+                  fontSize: 11,
+                  color: RD_TONE[presetReadiness(selected, checks).level],
+                  marginBottom: 10,
+                  display: "flex",
+                  gap: 6,
+                  alignItems: "center",
+                },
+              },
+              h(AlertTriangle, { size: 11 }),
+              presetReadiness(selected, checks).note
+            ),
           preview && preview.ok === false &&
             h("div", { style: { color: "#fca5a5", fontFamily: MONO, fontSize: 12 } }, preview.error),
           preview && preview.ok &&
@@ -742,39 +842,7 @@ export default function SISwitchBackendApp() {
               { style: { fontSize: 11, color: "#64748b", alignSelf: "center" } },
               "writes config.json under the shared lock · auto-backup · gateway hot-reloads in ~2 s"
             )
-          ),
-          result &&
-            h(
-              "div",
-              {
-                style: {
-                  marginTop: 12,
-                  padding: "10px 12px",
-                  borderRadius: 10,
-                  border: `1px solid ${result.ok ? "rgba(52,211,153,.4)" : "rgba(248,113,113,.4)"}`,
-                  background: result.ok ? "rgba(52,211,153,.07)" : "rgba(248,113,113,.07)",
-                  color: result.ok ? "#86efac" : "#fca5a5",
-                  fontSize: 12,
-                  display: "flex",
-                  gap: 8,
-                  alignItems: "flex-start",
-                },
-              },
-              result.ok ? h(CheckCircle2, { size: 15 }) : h(XCircle, { size: 15 }),
-              h(
-                "div",
-                { style: { flex: 1 } },
-                result.msg,
-                result.backup &&
-                  h(
-                    "div",
-                    { style: { fontFamily: MONO, fontSize: 11, color: "#64748b", marginTop: 4 } },
-                    `backup ${result.backup.id} · ${Object.entries(result.backup.sizes || {})
-                      .map(([f, n]) => `${f} ${n} B`)
-                      .join(" · ")}`
-                  )
-              )
-            )
+          )
         ),
 
       // ---- backups -------------------------------------------------------
@@ -999,5 +1067,125 @@ function envDiffList(title, map, tone) {
             )
           })
         )
+  )
+}
+
+// ---------------------------------------------------------------------------
+// preset readiness + card value chips
+// ---------------------------------------------------------------------------
+
+const RD_TONE = { ok: "#34d399", warn: "#fbbf24", block: "#f87171" }
+
+function presetReadiness(id, checks) {
+  switch (id) {
+    case "kiro-default":
+      return { level: "ok", note: null }
+    case "claude-local":
+      return checks.ninfer && checks.ninfer.online
+        ? { level: "ok", note: null }
+        : { level: "warn", note: "ninfer is offline — the local backend won't respond until it's up" }
+    case "claude-aws":
+      return checks.aws && checks.aws.credentials_file
+        ? { level: "ok", note: null }
+        : { level: "warn", note: "no ~/.aws/credentials found — Bedrock calls will fail auth" }
+    case "opencode-zen": {
+      if (!checks.opencode || !checks.opencode.found)
+        return { level: "block", note: "opencode binary not found on PATH" }
+      if (checks.opencode.major_ok === false)
+        return {
+          level: "block",
+          note: `opencode v${checks.opencode.version} — the gateway only accepts major 1 (install opencode-ai@1)`,
+        }
+      if (!checks.zen_key || !checks.zen_key.stored)
+        return { level: "warn", note: "no zen key stored yet" }
+      return { level: "ok", note: null }
+    }
+    default:
+      return { level: "ok", note: null }
+  }
+}
+
+function shortUrl(u) {
+  if (!u) return ""
+  return String(u).replace(/^https?:\/\//, "")
+}
+
+function valueChips(id, o, checks) {
+  const chips = []
+  const push = (key, label, value, tone) =>
+    chips.push(h(Chip, { key, tone: tone || "#94a3b8" }, `${label} ${value}`))
+  if (id === "claude-local") {
+    push("base", "base", shortUrl(o.base_url))
+    push("model", "model", o.model)
+  } else if (id === "claude-aws") {
+    push("profile", "profile", o.profile)
+    push("model", "model", o.model)
+  } else if (id === "opencode-zen") {
+    push("model", "model", o.model)
+    if (checks.zen_key && checks.zen_key.stored)
+      chips.push(h(Chip, { key: "key", tone: "#34d399" }, h(KeyRound, { size: 10 }), "key stored"))
+    else chips.push(h(Chip, { key: "key", tone: "#fbbf24" }, "no key"))
+  }
+  return chips
+}
+
+// option inputs, rendered in the detail panel (the cards stay input-free)
+function optionFields(id, meta, o, setOpt, zenModelOptions, defaults, zenStored) {
+  if (!meta.options.length) return null
+  return h(
+    "div",
+    { style: { display: "flex", flexDirection: "column", gap: 8, marginBottom: 12 } },
+    ...meta.options.map((opt) => {
+      if (opt.type === "select")
+        return h(
+          Field,
+          { key: opt.key, label: opt.label, hint: opt.hint },
+          h(
+            "select",
+            {
+              className: "swp-input",
+              style: { ...inputStyle, cursor: "pointer" },
+              value: o[opt.key] || (zenModelOptions[0] ? zenModelOptions[0].value : ""),
+              onChange: (e) => setOpt(id, opt.key, e.target.value),
+            },
+            zenModelOptions.map((m) => h("option", { key: m.value, value: m.value }, m.label))
+          )
+        )
+      if (opt.type === "password")
+        return h(
+          Field,
+          { key: opt.key, label: opt.label, hint: opt.hint },
+          h(
+            "div",
+            { style: { display: "flex", gap: 8, alignItems: "center" } },
+            h(
+              "input",
+              {
+                className: "swp-input",
+                style: { ...inputStyle, flex: 1 },
+                type: "password",
+                value: o[opt.key] || "",
+                placeholder: zenStored ? "stored" : "opencode.ai API key",
+                onChange: (e) => setOpt(id, opt.key, e.target.value),
+              }
+            ),
+            zenStored && h(KeyRound, { size: 14, style: { color: "#34d399" } })
+          )
+        )
+      return h(
+        Field,
+        { key: opt.key, label: opt.label, hint: opt.hint },
+        h(
+          "input",
+          {
+            className: "swp-input",
+            style: inputStyle,
+            value: o[opt.key] || "",
+            placeholder: defaults && defaults[dkey(id, opt.key)] ? defaults[dkey(id, opt.key)] : "",
+            onChange: (e) => setOpt(id, opt.key, e.target.value),
+          }
+        )
+      )
+    })
   )
 }
