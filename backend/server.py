@@ -567,12 +567,18 @@ def inject_zen_key(key: str | None) -> bool:
 # list it offers comes from opencode's OWN settings file. So the opencode-zen
 # preset manages that file: it upserts a ``zen`` provider (openai-compatible
 # package, baseURL = the zen gateway, apiKey = the stored key) and points the
-# top-level ``model`` at ``zen/<model>``. Writes go through opencode's own
-# write-lock sidecar, are atomic, and are backed up like everything else.
+# top-level ``model`` at ``zen/<model>``.
+#
+# opencode 1.x and 2.x use incompatible schemas for the same file (1.x:
+# ``provider``/``npm``/``options``; 2.x: ``providers``/``package``/
+# ``settings``) but each ignores the other's key, so the app writes BOTH
+# entries: the gateway's major-1 harness reads the v1 entry, a standalone 2.x
+# install reads the v2 entry. Writes go through opencode's own write-lock
+# sidecar, are atomic, and are backed up like everything else.
 # ---------------------------------------------------------------------------
 
 def zen_provider_entry(key: str) -> dict:
-    """The provider entry this app owns in opencode.json's ``providers`` map."""
+    """The 2.x provider entry this app owns in opencode.json's ``providers`` map."""
     return {
         "package": "aisdk:@ai-sdk/openai-compatible",
         "name": ZEN_PROVIDER_LABEL,
@@ -581,8 +587,34 @@ def zen_provider_entry(key: str) -> dict:
     }
 
 
+def zen_provider_entry_v1(key: str) -> dict:
+    """The 1.x provider entry for opencode.json's ``provider`` (singular) map.
+
+    opencode 1.x and 2.x use incompatible schemas for the same file: 1.x reads
+    ``provider`` with ``npm`` + ``options`` keys, 2.x reads ``providers`` with
+    ``package`` + ``settings``. Each version ignores the other's key (verified
+    against 1.19.6 and 2.4.1), so the app writes BOTH: the gateway's 1.x
+    harness uses the v1 entry, a standalone 2.x install uses the v2 entry.
+    """
+    return {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": ZEN_PROVIDER_LABEL,
+        "options": {"baseURL": ZEN_PROVIDER_BASE_URL, "apiKey": key},
+        "models": {m: {"name": m} for m in ZEN_FREE_MODELS + ZEN_PAID_MODELS},
+    }
+
+
+def _zen_entry_api_key(entry: dict) -> str | None:
+    """The apiKey of a zen entry in either schema (v2 settings / v1 options)."""
+    for block_name in ("settings", "options"):
+        block = entry.get(block_name)
+        if isinstance(block, dict) and block.get("apiKey"):
+            return block["apiKey"]
+    return None
+
+
 def upsert_zen_provider(model: str, key: str) -> bool:
-    """Upsert the zen provider + top-level model. Returns True when written."""
+    """Upsert the zen provider (both schema generations) + top-level model."""
     lock_fd = acquire_sidecar_lock(OPENCODE_JSON_LOCK)
     try:
         doc = read_json(OPENCODE_JSON)
@@ -591,11 +623,16 @@ def upsert_zen_provider(model: str, key: str) -> bool:
         providers = doc.get("providers")
         if not isinstance(providers, dict):
             providers = {}
+        providers_v1 = doc.get("provider")
+        if not isinstance(providers_v1, dict):
+            providers_v1 = {}
         # Remember the user's current default model (if it is not already a
         # zen/* ref) so remove_zen_provider can put it back.
         save_zen_prev_model(doc.get("model"))
         providers[ZEN_PROVIDER_NAME] = zen_provider_entry(key)
+        providers_v1[ZEN_PROVIDER_NAME] = zen_provider_entry_v1(key)
         doc["providers"] = providers
+        doc["provider"] = providers_v1
         doc["model"] = f"{ZEN_PROVIDER_NAME}/{model}"
         write_json(OPENCODE_JSON, doc)
         return True
@@ -604,24 +641,26 @@ def upsert_zen_provider(model: str, key: str) -> bool:
 
 
 def remove_zen_provider(stored_key: str | None) -> dict:
-    """Drop the app-managed zen provider (and a dangling zen/* model ref)."""
+    """Drop the app-managed zen provider (both schemas) + dangling model ref."""
     lock_fd = acquire_sidecar_lock(OPENCODE_JSON_LOCK)
     try:
         doc = read_json(OPENCODE_JSON)
         if not isinstance(doc, dict):
             return {"changed": False, "reason": "no opencode.json"}
         changed = False
-        providers = doc.get("providers")
-        if isinstance(providers, dict):
+        for map_name in ("providers", "provider"):
+            providers = doc.get(map_name)
+            if not isinstance(providers, dict):
+                continue
             entry = providers.get(ZEN_PROVIDER_NAME)
-            if isinstance(entry, dict):
-                settings = entry.get("settings")
-                api_key = settings.get("apiKey") if isinstance(settings, dict) else None
-                # Only remove an entry that carries an apiKey (ours). A
-                # user-managed provider named 'zen' without one is left alone.
-                if api_key is not None and (stored_key is None or api_key == stored_key):
-                    providers.pop(ZEN_PROVIDER_NAME, None)
-                    changed = True
+            if not isinstance(entry, dict):
+                continue
+            api_key = _zen_entry_api_key(entry)
+            # Only remove an entry that carries an apiKey (ours). A
+            # user-managed provider named 'zen' without one is left alone.
+            if api_key is not None and (stored_key is None or api_key == stored_key):
+                providers.pop(ZEN_PROVIDER_NAME, None)
+                changed = True
         model_ref = doc.get("model")
         if isinstance(model_ref, str) and model_ref.startswith(ZEN_PROVIDER_NAME + "/"):
             doc.pop("model", None)
@@ -642,11 +681,16 @@ def zen_provider_state() -> dict:
     doc = read_json(OPENCODE_JSON) or {}
     providers = doc.get("providers")
     entry = providers.get(ZEN_PROVIDER_NAME) if isinstance(providers, dict) else None
-    settings = entry.get("settings") if isinstance(entry, dict) else None
+    providers_v1 = doc.get("provider")
+    entry_v1 = providers_v1.get(ZEN_PROVIDER_NAME) if isinstance(providers_v1, dict) else None
     model_ref = doc.get("model")
     return {
         "provider_present": isinstance(entry, dict),
-        "has_api_key": bool(isinstance(settings, dict) and settings.get("apiKey")),
+        "provider_present_v1": isinstance(entry_v1, dict),
+        "has_api_key": bool(
+            (isinstance(entry, dict) and _zen_entry_api_key(entry))
+            or (isinstance(entry_v1, dict) and _zen_entry_api_key(entry_v1))
+        ),
         "model_ref": model_ref if isinstance(model_ref, str) else None,
     }
 
@@ -906,6 +950,7 @@ def build_state() -> dict:
                 "stored": zen_stored,
                 "in_opencode_json": zen_prov["has_api_key"],
                 "provider_present": zen_prov["provider_present"],
+                "provider_present_v1": zen_prov["provider_present_v1"],
                 "model_ref": zen_prov["model_ref"],
                 "in_claude_settings": zen_in_settings,
             },
