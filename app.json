@@ -1,0 +1,35 @@
+{
+  "name": "si-switch-backend",
+  "version": "0.1.0",
+  "displayName": "SI Switch Backend",
+  "description": "Switch the Kiro Crew agent backend between the kiro default, Claude Code on local inference (ninfer), Claude Code on AWS Bedrock, and OpenCode Zen free models - atomic config writes with backups, shared-lock safety, and gateway hot-reload.",
+  "author": "Silent Imperium",
+  "iconPath": "assets/icon.png",
+  "minKiroCrewVersion": "0.14.0",
+  "tags": ["agent", "backend", "claude", "bedrock", "ninfer", "opencode-zen", "switch"],
+  "platform": {
+    "os": ["windows", "linux"]
+  },
+  "ui": {
+    "entry": "index.mjs",
+    "pages": [
+      {
+        "route": "/apps/si-switch-backend",
+        "label": "SI Switch Backend",
+        "icon": "ToggleRight"
+      }
+    ]
+  },
+  "backend": {
+    "type": "python",
+    "entryPoint": "backend/server.py",
+    "port": "auto",
+    "healthCheck": "/health"
+  },
+  "permissions": {
+    "api": [
+      "/apps/si-switch-backend/api",
+      "/apps/si-switch-backend/api/*"
+    ]
+  }
+}
