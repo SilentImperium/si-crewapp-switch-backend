@@ -297,8 +297,8 @@ const PRESET_META = {
     icon: Zap,
     tone: "#22d3ee",
     options: [
-      { key: "model", label: "Zen model", type: "select", hint: "free models are listed first" },
-      { key: "key", label: "OpenCode API key", type: "password", hint: "stored in the app data dir (0600), injected into ~/.claude/settings.json - never written to config.json" },
+      { key: "model", label: "Zen model", type: "select", hint: "free models are listed first; written into opencode.json as the active model" },
+      { key: "key", label: "OpenCode API key", type: "password", hint: "stored in the app data dir (0600) and written into the 'zen' provider of ~/.config/opencode/opencode.json - never written to config.json. Leave blank to keep the stored key." },
     ],
   },
 }
@@ -350,10 +350,11 @@ export default function SISwitchBackendApp() {
           model: env.ANTHROPIC_MODEL || "qwen/qwen3.8-27b",
         }
       if (!next["claude-aws"]) next["claude-aws"] = { region: "us-east-1", profile: "default", model: "anthropic.claude-sonnet-4-5-20250929-v1:0" }
+      const zenRef = checks && checks.zen_key && checks.zen_key.model_ref
       if (!next["opencode-zen"])
         next["opencode-zen"] = {
-          model: env.ANTHROPIC_MODEL && !env.ANTHROPIC_BASE_URL
-            ? env.ANTHROPIC_MODEL
+          model: typeof zenRef === "string" && zenRef.startsWith("zen/")
+            ? zenRef.slice(4)
             : "big-pickle",
           key: "",
         }
@@ -586,6 +587,7 @@ export default function SISwitchBackendApp() {
           healthChip("ninfer", checks.ninfer),
           healthChip("claude CLI", checks.claude_cli),
           healthChip("aws", checks.aws),
+          healthChip("opencode", checks.opencode),
           healthChip("zen key", checks.zen_key)
         ),
 
@@ -660,7 +662,7 @@ export default function SISwitchBackendApp() {
                             style: { ...inputStyle, flex: 1 },
                             type: "password",
                             value: o[opt.key] || "",
-                            placeholder: zenStored ? "stored (leave blank to keep)" : "opencode.ai API key",
+                            placeholder: zenStored ? "stored" : "opencode.ai API key",
                             onChange: (e) => setOpt(id, opt.key, e.target.value),
                             onClick: (e) => e.stopPropagation(),
                           }
@@ -872,10 +874,26 @@ function healthChip(label, c) {
       text = c.credentials_file
         ? `profiles: ${(c.profiles || []).join(", ") || "?"}`
         : "no ~/.aws/credentials"
+    } else if (label === "opencode") {
+      if (c.found) {
+        if (c.major_ok === false) {
+          tone = "#f87171"
+          text = `v${c.version || "?"} · major ${c.major} (gateway needs 1)`
+        } else if (c.major_ok === true) {
+          tone = "#34d399"
+          text = `v${c.version} · ok`
+        } else {
+          tone = "#fbbf24"
+          text = c.issue || `v${c.version || "?"}`
+        }
+      } else {
+        tone = "#f87171"
+        text = "not found"
+      }
     } else if (label === "zen key") {
       tone = c.stored ? "#34d399" : "#64748b"
       text = c.stored
-        ? `stored${c.in_claude_settings ? " · in claude settings" : ""}`
+        ? `stored${c.in_opencode_json ? " · in opencode.json" : ""}`
         : "not stored"
     }
   }

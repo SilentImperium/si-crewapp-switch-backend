@@ -7,7 +7,9 @@ Switches Kiro Crew's agent ACP backend - the ``agent`` block of
   * ``kiro-default``   the stock Kiro backend (``member_acp_backend: "kas"``)
   * ``claude-local``   Claude Code harness -> local inference (ninfer)
   * ``claude-aws``     Claude Code harness -> AWS Bedrock
-  * ``opencode-zen``   Claude Code harness -> OpenCode Zen gateway
+  * ``opencode-zen``   OpenCode harness (``opencode acp``) -> OpenCode Zen
+                     gateway, via the ``zen`` provider in opencode's own
+                     settings file (``~/.config/opencode/opencode.json``)
 
 The Kiro Crew gateway reverse-proxies ``/apps/si-switch-backend/api/*`` to
 this server; the UI talks to the gateway, and the gateway signs every proxied
@@ -22,9 +24,9 @@ Endpoints (as seen by the gateway, which prepends /api/):
   POST   /api/apply         {preset, options} -> atomic write + backup
   GET    /api/backups       list of app-made backups
   POST   /api/restore       {backup_id} -> restore config (+ claude settings)
-  GET    /api/zen-key       {present} (never returns the key itself)
-  POST   /api/zen-key       {key} -> store + inject into ~/.claude/settings.json
-  DELETE /api/zen-key       remove stored key + drop it from claude settings
+  GET    /api/zen-key       {present, in_opencode_json} (never returns the key)
+  POST   /api/zen-key       {key} -> store + upsert the zen provider in opencode.json
+  DELETE /api/zen-key       remove stored key + drop the zen provider from opencode.json
 
 Safety model
 ------------
@@ -40,8 +42,14 @@ Safety model
   be written and then silently dropped at load.
 * The OpenCode Zen API key is a credential: Kiro Crew refuses
   credential-looking names in ``agent.env`` (stored in plaintext), so the key
-  lives in the app's data dir (mode 0600) and is injected into the Claude
-  CLI's own ``~/.claude/settings.json`` ``env`` block instead.
+  lives in the app's data dir (mode 0600) and is written into the ``zen``
+  provider entry of opencode's own ``~/.config/opencode/opencode.json``
+  (``settings.apiKey``), which the OpenCode harness reads at launch.
+* The opencode-zen preset switches the ACP backend to ``opencode`` and
+  manages opencode's settings file; the gateway launches ``opencode acp``
+  (binary resolved from ``OPENCODE_BIN`` / PATH, major 1 only) and pulls its
+  model list from that file, so the ``zen`` provider + top-level ``model``
+  are what make the preset work.
 * The gateway hot-reloads ``config.json`` on a ~2 s fingerprint poll, so a
   switch takes effect without a gateway restart.
 """
@@ -77,6 +85,16 @@ CONFIG_LOCK = CREW_HOME / "config.json.lock"
 LOCAL_OVERLAY = CREW_HOME / "config.local.json"
 PROVIDER_MODELS = CREW_HOME / "provider_models.json"
 CLAUDE_SETTINGS = Path.home() / ".claude" / "settings.json"
+OPENCODE_JSON = Path(
+    os.environ.get("OPENCODE_CONFIG")
+    or (Path.home() / ".config" / "opencode" / "opencode.json")
+)
+# opencode's own write-lock sidecar for opencode.json (msvcrt/flock, same
+# family as the crew sidecar lock); we take it before writing the file.
+OPENCODE_JSON_LOCK = OPENCODE_JSON.parent / ".opencode.json.write-lock"
+# The gateway's opencode harness is measured against major 1 and refuses any
+# other major at launch (kiro_crew.acp.harness.opencode._OPENCODE_TESTED_MAJOR).
+OPENCODE_TESTED_MAJOR = 1
 
 DATA_DIR = CREW_HOME / "apps" / APP_NAME / "data"
 BACKUP_DIR = DATA_DIR / "backups"
@@ -87,6 +105,11 @@ ZEN_KEY_FILE = DATA_DIR / "zen.json"
 # ---------------------------------------------------------------------------
 
 ZEN_BASE_URL = "https://opencode.ai/zen"
+# OpenAI-compatible base for the openai-compatible provider package (the SDK
+# appends /chat/completions etc.); the zen gateway serves it at /zen/v1.
+ZEN_PROVIDER_BASE_URL = ZEN_BASE_URL + "/v1"
+ZEN_PROVIDER_NAME = "zen"
+ZEN_PROVIDER_LABEL = "OpenCode Zen"
 
 ZEN_FREE_MODELS = [
     "big-pickle",
@@ -150,15 +173,16 @@ PRESETS = {
         "options": ["region", "profile", "model"],
     },
     "opencode-zen": {
-        "title": "Claude Code + OpenCode Zen",
-        "summary": "Claude Code harness pointed at the OpenCode Zen gateway "
-        "(free + paid models). The Zen API key is stored in the app data dir "
-        "and injected into the Claude CLI's own settings file, because Kiro "
-        "Crew refuses credential-looking names in agent.env.",
+        "title": "OpenCode + OpenCode Zen",
+        "summary": "OpenCode harness (opencode acp) pointed at the OpenCode Zen "
+        "gateway (free + paid models). The app manages opencode's own settings "
+        "file: it upserts a 'zen' provider (with your API key) and sets the "
+        "active model there. The key is stored in the app data dir (mode 0600) "
+        "and written into the provider entry - it never lands in config.json.",
         "agent": {
             "provider": "acp",
-            "acp_backend": "claude",
-            "member_acp_backend": "claude",
+            "acp_backend": "opencode",
+            "member_acp_backend": "opencode",
         },
         "options": ["model", "key"],
     },
@@ -292,7 +316,7 @@ def _read_index() -> list:
     return idx if isinstance(idx, list) else []
 
 
-def make_backup(preset: str, touch_claude_settings: bool) -> dict:
+def make_backup(preset: str, touch_claude_settings: bool, touch_opencode: bool = False) -> dict:
     """Snapshot the files this write will touch. Returns the index entry."""
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -310,6 +334,7 @@ def make_backup(preset: str, touch_claude_settings: bool) -> dict:
         "preset": preset,
         "config": None,
         "claude_settings": None,
+        "opencode": None,
         "sizes": {},
     }
     if CONFIG_PATH.exists():
@@ -322,6 +347,11 @@ def make_backup(preset: str, touch_claude_settings: bool) -> dict:
         shutil.copy2(CLAUDE_SETTINGS, BACKUP_DIR / name)
         entry["claude_settings"] = name
         entry["sizes"]["claude_settings"] = CLAUDE_SETTINGS.stat().st_size
+    if touch_opencode and OPENCODE_JSON.exists():
+        name = f"opencode.json-{entry_id}.bak"
+        shutil.copy2(OPENCODE_JSON, BACKUP_DIR / name)
+        entry["opencode"] = name
+        entry["sizes"]["opencode"] = OPENCODE_JSON.stat().st_size
     idx.append(entry)
     # keep the index bounded
     write_json(_backup_index_path(), idx[-50:])
@@ -349,6 +379,14 @@ def restore_backup(backup_id: str) -> dict:
             src = BACKUP_DIR / entry["claude_settings"]
             atomic_write(CLAUDE_SETTINGS, src.read_bytes())
             restored["claude_settings"] = entry["claude_settings"]
+        if entry.get("opencode"):
+            src = BACKUP_DIR / entry["opencode"]
+            lock_fd = acquire_sidecar_lock(OPENCODE_JSON_LOCK)
+            try:
+                atomic_write(OPENCODE_JSON, src.read_bytes())
+            finally:
+                os.close(lock_fd)
+            restored["opencode"] = entry["opencode"]
         return {"ok": True, "restored": restored, "backup_id": backup_id}
     return {"ok": False, "error": f"backup {backup_id!r} not found"}
 
@@ -380,12 +418,10 @@ def build_env(preset: str, options: dict) -> dict:
             "ANTHROPIC_MODEL": str(opts.get("model") or DEFAULTS["bedrock_model"]),
         }
     if preset == "opencode-zen":
-        model = str(opts.get("model") or DEFAULTS["zen_model"])
-        return {
-            "ANTHROPIC_BASE_URL": ZEN_BASE_URL,
-            "ANTHROPIC_MODEL": model,
-            "CLAUDE_CODE_SUBAGENT_MODEL": model,
-        }
+        # No agent.env at all: the OpenCode harness reads its provider (and
+        # key) from opencode.json, and the gateway refuses OPENCODE_* names in
+        # agent.env anyway.
+        return {}
     raise ValueError(f"unknown preset {preset!r}")
 
 
@@ -410,6 +446,10 @@ def current_agent_block() -> dict:
 def detect_preset(agent: dict) -> str:
     env = agent.get("env") if isinstance(agent.get("env"), dict) else {}
     backend = agent.get("acp_backend")
+    if backend == "opencode":
+        # The only opencode preset this app manages is the zen one; a manual
+        # opencode backend reads the same opencode.json the app manages.
+        return "opencode-zen"
     if backend == "claude":
         if str(env.get("CLAUDE_CODE_USE_BEDROCK")) == "1":
             return "claude-aws"
@@ -493,6 +533,173 @@ def inject_zen_key(key: str | None) -> bool:
     CLAUDE_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
     write_json(CLAUDE_SETTINGS, doc)
     return True
+
+
+# ---------------------------------------------------------------------------
+# OpenCode settings (~/.config/opencode/opencode.json) - zen provider manager
+#
+# The gateway launches the opencode harness (``opencode acp``) and the model
+# list it offers comes from opencode's OWN settings file. So the opencode-zen
+# preset manages that file: it upserts a ``zen`` provider (openai-compatible
+# package, baseURL = the zen gateway, apiKey = the stored key) and points the
+# top-level ``model`` at ``zen/<model>``. Writes go through opencode's own
+# write-lock sidecar, are atomic, and are backed up like everything else.
+# ---------------------------------------------------------------------------
+
+def zen_provider_entry(key: str) -> dict:
+    """The provider entry this app owns in opencode.json's ``providers`` map."""
+    return {
+        "package": "aisdk:@ai-sdk/openai-compatible",
+        "name": ZEN_PROVIDER_LABEL,
+        "settings": {"baseURL": ZEN_PROVIDER_BASE_URL, "apiKey": key},
+        "models": {m: {"name": m} for m in ZEN_FREE_MODELS + ZEN_PAID_MODELS},
+    }
+
+
+def upsert_zen_provider(model: str, key: str) -> bool:
+    """Upsert the zen provider + top-level model. Returns True when written."""
+    lock_fd = acquire_sidecar_lock(OPENCODE_JSON_LOCK)
+    try:
+        doc = read_json(OPENCODE_JSON)
+        if not isinstance(doc, dict):
+            doc = {"$schema": "https://opencode.ai/config.json"}
+        providers = doc.get("providers")
+        if not isinstance(providers, dict):
+            providers = {}
+        providers[ZEN_PROVIDER_NAME] = zen_provider_entry(key)
+        doc["providers"] = providers
+        doc["model"] = f"{ZEN_PROVIDER_NAME}/{model}"
+        write_json(OPENCODE_JSON, doc)
+        return True
+    finally:
+        os.close(lock_fd)
+
+
+def remove_zen_provider(stored_key: str | None) -> dict:
+    """Drop the app-managed zen provider (and a dangling zen/* model ref)."""
+    lock_fd = acquire_sidecar_lock(OPENCODE_JSON_LOCK)
+    try:
+        doc = read_json(OPENCODE_JSON)
+        if not isinstance(doc, dict):
+            return {"changed": False, "reason": "no opencode.json"}
+        changed = False
+        providers = doc.get("providers")
+        if isinstance(providers, dict):
+            entry = providers.get(ZEN_PROVIDER_NAME)
+            if isinstance(entry, dict):
+                settings = entry.get("settings")
+                api_key = settings.get("apiKey") if isinstance(settings, dict) else None
+                # Only remove an entry that carries an apiKey (ours). A
+                # user-managed provider named 'zen' without one is left alone.
+                if api_key is not None and (stored_key is None or api_key == stored_key):
+                    providers.pop(ZEN_PROVIDER_NAME, None)
+                    changed = True
+        model_ref = doc.get("model")
+        if isinstance(model_ref, str) and model_ref.startswith(ZEN_PROVIDER_NAME + "/"):
+            doc.pop("model", None)
+            changed = True
+        if changed:
+            write_json(OPENCODE_JSON, doc)
+        return {"changed": changed}
+    finally:
+        os.close(lock_fd)
+
+
+def zen_provider_state() -> dict:
+    """Read-only view of the zen provider + top-level model for /api/state."""
+    doc = read_json(OPENCODE_JSON) or {}
+    providers = doc.get("providers")
+    entry = providers.get(ZEN_PROVIDER_NAME) if isinstance(providers, dict) else None
+    settings = entry.get("settings") if isinstance(entry, dict) else None
+    model_ref = doc.get("model")
+    return {
+        "provider_present": isinstance(entry, dict),
+        "has_api_key": bool(isinstance(settings, dict) and settings.get("apiKey")),
+        "model_ref": model_ref if isinstance(model_ref, str) else None,
+    }
+
+
+def opencode_binary_state() -> dict:
+    """Where the gateway would resolve the opencode binary, and its major.
+
+    Mirrors kiro_crew's ladder (OPENCODE_BIN override, then PATH +
+    ~/.opencode/bin; the mise rung is skipped - it is not installed here)
+    and the major gate in the gateway's opencode harness. The version probe
+    is cached for 60 s so the 5 s UI poll does not spawn a child every time.
+    """
+    out = {
+        "found": False,
+        "path": None,
+        "version": None,
+        "major": None,
+        "major_ok": None,
+        "issue": None,
+    }
+    candidate = os.environ.get("OPENCODE_BIN")
+    if candidate and Path(candidate).is_file():
+        out["path"] = candidate
+        out["found"] = True
+    else:
+        import shutil
+
+        dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d]
+        dirs.append(str(Path.home() / ".opencode" / "bin"))
+        resolved = shutil.which("opencode", path=os.pathsep.join(dirs))
+        if resolved:
+            out["path"] = resolved
+            out["found"] = True
+    if not out["found"]:
+        out["issue"] = (
+            "opencode not found (searched OPENCODE_BIN, PATH and "
+            "~/.opencode/bin). Install it with 'npm i -g opencode-ai@1' or "
+            "the opencode.ai installer, then restart KiroCrew"
+        )
+        return out
+
+    now = time.time()
+    if (
+        _OPENCODE_PROBE_CACHE["path"] == out["path"]
+        and now - _OPENCODE_PROBE_CACHE["at"] < 60.0
+        and _OPENCODE_PROBE_CACHE["state"]
+    ):
+        return {**out, **_OPENCODE_PROBE_CACHE["state"]}
+
+    extra: dict = {}
+    try:
+        import subprocess
+
+        r = subprocess.run(
+            [out["path"], "--version"],
+            capture_output=True, text=True, timeout=10,
+        )
+        banner = ((r.stdout or r.stderr) or "").strip()
+        extra["version"] = banner.splitlines()[0] if banner else None
+    except Exception as e:  # noqa: BLE001 - report, don't crash state
+        extra["issue"] = f"version probe failed: {e.__class__.__name__}: {e}"
+        _OPENCODE_PROBE_CACHE.update(path=out["path"], at=now, state=extra)
+        return {**out, **extra}
+
+    # Same shape the gateway's gate parses: first "major.minor" in the banner.
+    m = re.search(r"(?:^|\D)(\d+)\.\d+", extra.get("version") or "")
+    if m:
+        extra["major"] = int(m.group(1))
+        extra["major_ok"] = extra["major"] == OPENCODE_TESTED_MAJOR
+        if not extra["major_ok"]:
+            extra["issue"] = (
+                f"the gateway's opencode harness only accepts major "
+                f"{OPENCODE_TESTED_MAJOR} (its tested line); this binary is "
+                f"major {extra['major']}. Install 'npm i -g opencode-ai@1' "
+                "so a 1.x binary resolves first (it currently loses to a "
+                "newer one on PATH), or set OPENCODE_BIN to a 1.x binary, "
+                "then restart KiroCrew"
+            )
+    else:
+        extra["issue"] = "could not parse the binary's version banner"
+    _OPENCODE_PROBE_CACHE.update(path=out["path"], at=now, state=extra)
+    return {**out, **extra}
+
+
+_OPENCODE_PROBE_CACHE: dict = {"path": None, "at": 0.0, "state": None}
 
 
 # ---------------------------------------------------------------------------
@@ -623,14 +830,35 @@ def build_state() -> dict:
     claude = shutil.which("claude")
     zen_stored = load_zen_key() is not None
     zen_in_settings = "ANTHROPIC_AUTH_TOKEN" in claude_settings_env()
+    zen_prov = zen_provider_state()
+    opencode = opencode_binary_state()
     overlay = read_json(LOCAL_OVERLAY)
     overlay_agent = isinstance(overlay, dict) and isinstance(overlay.get("agent"), dict)
+
+    warnings = []
+    if overlay_agent:
+        warnings.append("config.local.json carries an agent section that overlays "
+                        "config.json - a switch may be shadowed")
+    if detect_preset(agent) == "opencode-zen":
+        if not opencode["found"]:
+            warnings.append(
+                "opencode binary not found - the gateway cannot launch the "
+                "opencode backend until it is installed (see the opencode chip)"
+            )
+        elif opencode.get("major_ok") is False:
+            warnings.append(
+                f"opencode binary major {opencode.get('major')} is not the "
+                f"major the gateway's harness accepts ({OPENCODE_TESTED_MAJOR}) - "
+                f"{opencode.get('issue')}"
+            )
+
     return {
         "app": {"name": APP_NAME, "version": APP_VERSION},
         "paths": {
             "crew_home": str(CREW_HOME),
             "config": str(CONFIG_PATH),
             "claude_settings": str(CLAUDE_SETTINGS),
+            "opencode_json": str(OPENCODE_JSON),
             "provider_models": str(PROVIDER_MODELS),
             "data_dir": str(DATA_DIR),
         },
@@ -641,13 +869,16 @@ def build_state() -> dict:
             "ninfer": ninfer,
             "claude_cli": {"found": bool(claude), "path": claude},
             "aws": aws_profile_info(),
-            "zen_key": {"stored": zen_stored, "in_claude_settings": zen_in_settings},
+            "opencode": opencode,
+            "zen_key": {
+                "stored": zen_stored,
+                "in_opencode_json": zen_prov["has_api_key"],
+                "provider_present": zen_prov["provider_present"],
+                "model_ref": zen_prov["model_ref"],
+                "in_claude_settings": zen_in_settings,
+            },
         },
-        "warnings": (
-            ["config.local.json carries an agent section that overlays "
-             "config.json - a switch may be shadowed"]
-            if overlay_agent else []
-        ),
+        "warnings": warnings,
         "pinned_cc_models": agent_model_state_summary(),
         "backups": list_backups(),
     }
@@ -682,18 +913,24 @@ def compute_target(preset: str, options: dict) -> dict:
         if not zen_key:
             raise ValueError(
                 "OpenCode Zen needs an API key: paste it into the key field "
-                "(it is stored in the app data dir, mode 0600, and injected "
-                "into ~/.claude/settings.json - it never lands in config.json)"
+                "(it is stored in the app data dir, mode 0600, and written into "
+                "the 'zen' provider of opencode's settings file - it never "
+                "lands in config.json)"
             )
+        zen_model = str((options or {}).get("model") or DEFAULTS["zen_model"])
         side_effects.append(
-            "inject ANTHROPIC_AUTH_TOKEN into ~/.claude/settings.json (env block)"
+            f"upsert 'zen' provider (baseURL {ZEN_PROVIDER_BASE_URL}, key, "
+            f"model {zen_model!r}) into {OPENCODE_JSON} and set its top-level "
+            f"model to 'zen/{zen_model}'"
         )
     if preset == "claude-local":
         model = new_env.get("ANTHROPIC_MODEL", "")
         if model and ensure_will_register(model):
             side_effects.append(f"register custom model {model!r} in provider_models.json")
     if preset == "kiro-default" and load_zen_key():
-        side_effects.append("drop stored OpenCode Zen key from ~/.claude/settings.json")
+        side_effects.append(
+            "keep the stored OpenCode Zen key (re-switching back needs no re-entry)"
+        )
 
     return {
         "preset": preset,
@@ -718,10 +955,18 @@ def apply_switch(preset: str, options: dict) -> dict:
     old_agent = current_agent_block()
     old_env = old_agent.get("env") if isinstance(old_agent.get("env"), dict) else {}
 
-    touch_claude = bool(plan["zen_key"]) or (
-        preset == "kiro-default" and load_zen_key() is not None
+    # Legacy migration: older app versions injected ANTHROPIC_AUTH_TOKEN
+    # into the Claude CLI settings; back that file up when we may clean it.
+    legacy_token = "ANTHROPIC_AUTH_TOKEN" in claude_settings_env()
+    touch_claude = legacy_token and (
+        plan["zen_key"] is not None or load_zen_key() is not None
     )
-    entry = make_backup(preset, touch_claude_settings=touch_claude)
+    touch_opencode = preset == "opencode-zen"
+    entry = make_backup(
+        preset,
+        touch_claude_settings=touch_claude,
+        touch_opencode=touch_opencode,
+    )
 
     # 1) config.json under the shared sidecar lock
     lock_fd = acquire_sidecar_lock(CONFIG_LOCK)
@@ -734,15 +979,18 @@ def apply_switch(preset: str, options: dict) -> dict:
     finally:
         os.close(lock_fd)
 
-    # 2) zen key -> claude CLI settings
+    # 2) zen key -> opencode settings (provider upsert + top-level model)
     if plan["zen_key"]:
         store_zen_key(plan["zen_key"])
-        inject_zen_key(plan["zen_key"])
-    if preset == "kiro-default" and load_zen_key() is not None:
-        inject_zen_key(None)  # removes only the token we stored
-        drop_zen_key()
+        zen_model = str((options or {}).get("model") or DEFAULTS["zen_model"])
+        upsert_zen_provider(zen_model, plan["zen_key"])
 
-    # 3) custom model registration
+    # 3) legacy cleanup: drop the old ANTHROPIC_AUTH_TOKEN we used to inject
+    #    (only when it matches the key we store - a user-managed value stays).
+    if legacy_token:
+        inject_zen_key(None)
+
+    # 4) custom model registration
     if preset == "claude-local":
         model = plan["env"].get("ANTHROPIC_MODEL", "")
         if model:
@@ -822,11 +1070,19 @@ class Handler(BaseHTTPRequestHandler):
                 "defaults": DEFAULTS,
                 "zen_models": {"free": ZEN_FREE_MODELS, "paid": ZEN_PAID_MODELS},
                 "zen_base_url": ZEN_BASE_URL,
+                "zen_provider_base_url": ZEN_PROVIDER_BASE_URL,
+                "opencode_json": str(OPENCODE_JSON),
+                "opencode_tested_major": OPENCODE_TESTED_MAJOR,
             })
         if path == "/api/backups":
             return self._send(200, {"backups": list_backups()})
         if path == "/api/zen-key":
-            return self._send(200, {"present": load_zen_key() is not None})
+            prov = zen_provider_state()
+            return self._send(200, {
+                "present": load_zen_key() is not None,
+                "in_opencode_json": prov["has_api_key"],
+                "model_ref": prov["model_ref"],
+            })
         return self._err(404, f"no such route: {path}")
 
     def do_POST(self):  # noqa: N802
@@ -890,8 +1146,20 @@ class Handler(BaseHTTPRequestHandler):
             if not key:
                 return self._err(400, "key is required")
             store_zen_key(key)
-            inject_zen_key(key)
-            return self._send(200, {"ok": True, "injected": True})
+            # Make the key usable right away: upsert the provider, keeping an
+            # existing zen/* model choice if there is one.
+            doc = read_json(OPENCODE_JSON) or {}
+            model_ref = doc.get("model")
+            if isinstance(model_ref, str) and model_ref.startswith(ZEN_PROVIDER_NAME + "/"):
+                model = model_ref.split("/", 1)[1]
+            else:
+                model = DEFAULTS["zen_model"]
+            upsert_zen_provider(model, key)
+            return self._send(200, {
+                "ok": True,
+                "injected": True,
+                "model": f"{ZEN_PROVIDER_NAME}/{model}",
+            })
         return self._err(404, f"no such route: {path}")
 
     def do_DELETE(self):  # noqa: N802
@@ -906,11 +1174,18 @@ class Handler(BaseHTTPRequestHandler):
     def _delete(self) -> None:
         path = self.path.split("?", 1)[0]
         if path == "/api/zen-key":
-            if load_zen_key() is None:
+            stored = load_zen_key()
+            if stored is None:
                 return self._send(200, {"ok": True, "was_present": False})
+            # legacy cleanup first (it compares against the stored key)
             inject_zen_key(None)
             drop_zen_key()
-            return self._send(200, {"ok": True, "was_present": True})
+            removed = remove_zen_provider(stored)
+            return self._send(200, {
+                "ok": True,
+                "was_present": True,
+                "opencode_provider_removed": removed.get("changed", False),
+            })
         return self._err(404, f"no such route: {path}")
 
 
