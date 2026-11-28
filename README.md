@@ -6,7 +6,7 @@ Switches the **Kiro Crew agent backend** — the `agent` block of
 | Preset | What it does |
 |---|---|
 | **Kiro default** | Stock Kiro backend: `acp_backend: ""`, `member_acp_backend: "kas"`, `agent.env` removed |
-| **Claude Code + local inference** | `acp_backend: "claude"` pointed at your local OpenAI-compatible server (ninfer) via `ANTHROPIC_BASE_URL` + `ANTHROPIC_MODEL` — no API key needed |
+| **Claude Code + local inference** | `acp_backend: "claude"` pointed at your local OpenAI-compatible server (ninfer) via `ANTHROPIC_BASE_URL` + `ANTHROPIC_MODEL` — no API key needed. Also writes the model's token caps (`CLAUDE_CODE_MAX_CONTEXT_TOKENS` / `CLAUDE_CODE_MAX_OUTPUT_TOKENS`) into `~/.claude/settings.json` `env` and the model's context window into `model_windows.json` (both cap names end in `TOKENS`, which Kiro Crew's `agent.env` credential filter refuses, and an unlisted model would be budgeted the 1M `auto` window) |
 | **Claude Code + AWS Bedrock** | `acp_backend: "claude"` in Bedrock mode: `CLAUDE_CODE_USE_BEDROCK=1`, `AWS_REGION`, `AWS_PROFILE`, `ANTHROPIC_MODEL`. Credentials come from your `~/.aws` — nothing secret is written |
 | **Claude Code + OpenCode Zen** | `acp_backend: "claude"` pointed at the OpenCode Zen gateway (`https://opencode.ai/zen`) with free models (`big-pickle`, `deepseek-v4-flash-free`, `mimo-v2.5-free`, `qwen3.6-plus-free`, `minimax-m3-free`, `nemotron-3-ultra-free`, `north-mini-code-free`) or paid ones |
 
@@ -33,18 +33,25 @@ Switches the **Kiro Crew agent backend** — the `agent` block of
   (it's stored in plaintext). The key is kept in the app data dir (mode
   0600) and injected into the Claude CLI's own `~/.claude/settings.json`
   `env` block instead. Switching back to *Kiro default* drops it again.
-- **Hot-reload.** The gateway polls `config.json` every ~2 s and
-  hot-reloads — a switch takes effect **without a gateway restart**.
-  Running agent sessions pick the new backend up at their next session
-  start.
+- **Hot-reload, with one exception.** The gateway polls `config.json`
+  every ~2 s and hot-reloads — a switch whose `agent.env` is unchanged
+  takes effect **without a gateway restart**. Running agent sessions pick
+  the new backend up at their next session start.
+  **But** env values are read at gateway/ACP *spawn* time, so a switch
+  that changes `agent.env`, the Claude-settings token caps, or the
+  model's window budget **needs a gateway restart** (quit and reopen
+  KiroCrew; the desktop app respawns a wedged gateway within ~1 min).
+  The apply/preview responses report this via `restart_required`, and the
+  UI shows an amber restart banner after such a switch.
 
 ## What it touches
 
 | File | When |
 |---|---|
 | `~/.kiro/crew/config.json` | every switch (the `agent` block only) |
-| `~/.claude/settings.json` | Zen preset (adds/removes `env.ANTHROPIC_AUTH_TOKEN`), backed up |
+| `~/.claude/settings.json` | Zen preset (adds/removes `env.ANTHROPIC_AUTH_TOKEN`) and claude-local (adds/removes `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS` + `env.CLAUDE_CODE_MAX_OUTPUT_TOKENS` — removed only when they still carry the app-written values), backed up |
 | `~/.kiro/crew/provider_models.json` | when a local model isn't in the `claude_code` catalog yet (idempotent registration + label) |
+| `~/.kiro/crew/model_windows.json` | claude-local preset (sets the model's context window so kirocrew doesn't budget it the 1M `auto` ceiling), backed up |
 | `~/.kiro/crew/agent_model_state.json` | **read-only** (gateway-managed; the UI shows any `cc_model` pins) |
 
 The app never touches `agent_model_state.json` — the gateway owns it
@@ -67,7 +74,9 @@ file change).
 - App data: `~/.kiro/crew/apps/si-switch-backend/data/`
   - `zen.json` — the OpenCode Zen API key (mode 0600), if the Zen preset is in use
   - `backups/` — timestamped `config.json-*.bak` / `claude-settings.json-*.bak`
-    + `index.json`
+    / `model-windows.json-*.bak` + `index.json`
+  - `claude_local_knobs.json` — the token-cap values the app wrote into
+    `~/.claude/settings.json` (so a switch away removes only app-owned keys)
 - Backend stdout: `~/.kiro/crew/apps/si-switch-backend/data/logs/backend.log`
 
 Disabling or uninstalling the app keeps this data directory;
@@ -105,6 +114,7 @@ POST   /api/zen-key      {key}
 DELETE /api/zen-key
 ```
 
-`options` per preset: `claude-local` → `base_url`, `model`;
+`options` per preset: `claude-local` → `base_url`, `model`, `context`
+(default `131072`), `max_output` (default `16384`);
 `claude-aws` → `region`, `profile`, `model`;
 `opencode-zen` → `model`, `key` (key optional if already stored).

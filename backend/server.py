@@ -50,8 +50,22 @@ Safety model
   (binary resolved from ``OPENCODE_BIN`` / PATH, major 1 only) and pulls its
   model list from that file, so the ``zen`` provider + top-level ``model``
   are what make the preset work.
-* The gateway hot-reloads ``config.json`` on a ~2 s fingerprint poll, so a
-  switch takes effect without a gateway restart.
+* The claude-local preset writes the model's token caps
+  (CLAUDE_CODE_MAX_CONTEXT_TOKENS / CLAUDE_CODE_MAX_OUTPUT_TOKENS) into
+  the ``env`` block of ``~/.claude/settings.json`` and the model's context
+  window into ``model_windows.json``: both cap names end in TOKENS, which
+  Kiro Crew's agent.env credential filter refuses (they would be silently
+  dropped at gateway load), and an unlisted model is budgeted the 1M
+  ``auto`` window, which overflows a local server. Those files get the
+  same atomic-write + backup/restore treatment as everything else.
+* Switches that change the agent env, the Claude-settings caps, or the
+  model's window budget need a GATEWAY RESTART (those values are read at
+  gateway/ACP spawn time, not by the ~2 s config.json poll). The
+  apply/preview responses report this via ``restart_required``; the
+  KiroCrew desktop app respawns a wedged gateway within ~1 minute.
+* The gateway hot-reloads the rest of ``config.json`` on a ~2 s
+  fingerprint poll, so a switch whose env is unchanged takes effect
+  without a gateway restart.
 """
 
 from __future__ import annotations
@@ -59,8 +73,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -85,6 +102,11 @@ CONFIG_LOCK = CREW_HOME / "config.json.lock"
 LOCAL_OVERLAY = CREW_HOME / "config.local.json"
 PROVIDER_MODELS = CREW_HOME / "provider_models.json"
 CLAUDE_SETTINGS = Path.home() / ".claude" / "settings.json"
+# kirocrew's per-model context-window budget: {"<model ref>": <tokens>}. An
+# unknown model falls back to the "auto" entry (a 1M budget), which overflows
+# a local server's real window - so the claude-local preset writes the model's
+# true window here.
+MODEL_WINDOWS = CREW_HOME / "model_windows.json"
 OPENCODE_JSON = Path(
     os.environ.get("OPENCODE_CONFIG")
     or (Path.home() / ".config" / "opencode" / "opencode.json")
@@ -103,6 +125,10 @@ ZEN_KEY_FILE = DATA_DIR / "zen.json"
 # zen/*; restored when the zen key is deleted so a standalone opencode install
 # goes back to the model it used before the preset.
 ZEN_PREV_MODEL_FILE = DATA_DIR / "zen_prev_model.json"
+# The CLAUDE_CODE_MAX_*_TOKENS values the app last wrote into
+# ~/.claude/settings.json env - so a switch away can remove only the keys
+# WE own and never a user-managed value.
+CLAUDE_LOCAL_KNOBS_STATE = DATA_DIR / "claude_local_knobs.json"
 
 # ---------------------------------------------------------------------------
 # Preset definitions
@@ -136,6 +162,12 @@ ZEN_PAID_MODELS = [
 DEFAULTS = {
     "ninfer_url": "http://127.0.0.1:1234",
     "local_model": "qwen/qwen3.8-27b",
+    # Token caps for the local model (the ninfer server's real window). These
+    # ride in the ~/.claude/settings.json env block, NOT in agent.env: both
+    # knob names end in TOKENS, which Kiro Crew's agent.env credential
+    # filter refuses (it silently drops them at gateway load).
+    "local_context": "131072",
+    "local_max_output": "16384",
     "aws_region": "us-east-1",
     "aws_profile": "default",
     "bedrock_model": "anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -163,7 +195,7 @@ PRESETS = {
             "acp_backend": "claude",
             "member_acp_backend": "claude",
         },
-        "options": ["base_url", "model"],
+        "options": ["base_url", "model", "context", "max_output"],
     },
     "claude-aws": {
         "title": "Claude Code + AWS Bedrock",
@@ -320,7 +352,12 @@ def _read_index() -> list:
     return idx if isinstance(idx, list) else []
 
 
-def make_backup(preset: str, touch_claude_settings: bool, touch_opencode: bool = False) -> dict:
+def make_backup(
+    preset: str,
+    touch_claude_settings: bool,
+    touch_opencode: bool = False,
+    touch_model_windows: bool = False,
+) -> dict:
     """Snapshot the files this write will touch. Returns the index entry."""
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -339,6 +376,7 @@ def make_backup(preset: str, touch_claude_settings: bool, touch_opencode: bool =
         "config": None,
         "claude_settings": None,
         "opencode": None,
+        "model_windows": None,
         "sizes": {},
     }
     if CONFIG_PATH.exists():
@@ -356,6 +394,11 @@ def make_backup(preset: str, touch_claude_settings: bool, touch_opencode: bool =
         shutil.copy2(OPENCODE_JSON, BACKUP_DIR / name)
         entry["opencode"] = name
         entry["sizes"]["opencode"] = OPENCODE_JSON.stat().st_size
+    if touch_model_windows and MODEL_WINDOWS.exists():
+        name = f"model-windows.json-{entry_id}.bak"
+        shutil.copy2(MODEL_WINDOWS, BACKUP_DIR / name)
+        entry["model_windows"] = name
+        entry["sizes"]["model_windows"] = MODEL_WINDOWS.stat().st_size
     idx.append(entry)
     # keep the index bounded
     write_json(_backup_index_path(), idx[-50:])
@@ -391,6 +434,10 @@ def restore_backup(backup_id: str) -> dict:
             finally:
                 os.close(lock_fd)
             restored["opencode"] = entry["opencode"]
+        if entry.get("model_windows"):
+            src = BACKUP_DIR / entry["model_windows"]
+            atomic_write(MODEL_WINDOWS, src.read_bytes())
+            restored["model_windows"] = entry["model_windows"]
         return {"ok": True, "restored": restored, "backup_id": backup_id}
     return {"ok": False, "error": f"backup {backup_id!r} not found"}
 
@@ -402,13 +449,19 @@ def restore_backup(backup_id: str) -> dict:
 def build_env(preset: str, options: dict) -> dict:
     """The full agent.env mapping a preset produces (empty = key removed)."""
     opts = {**{k: DEFAULTS[k] for k in (
-        "ninfer_url", "local_model", "aws_region", "aws_profile",
-        "bedrock_model", "zen_model")}, **{k: v for k, v in (options or {}).items() if v}}
+        "ninfer_url", "local_model", "local_context", "local_max_output",
+        "aws_region", "aws_profile", "bedrock_model", "zen_model")},
+        **{k: v for k, v in (options or {}).items() if v}}
     if preset == "kiro-default":
         return {}
     if preset == "claude-local":
         base = str(opts.get("base_url") or DEFAULTS["ninfer_url"]).rstrip("/")
         model = str(opts.get("model") or DEFAULTS["local_model"])
+        # The token-cap knobs (CLAUDE_CODE_MAX_CONTEXT_TOKENS /
+        # CLAUDE_CODE_MAX_OUTPUT_TOKENS) deliberately do NOT land here: both
+        # names end in TOKENS, which Kiro Crew's agent.env credential filter
+        # refuses. compute_target routes them to the ~/.claude/settings.json
+        # env block instead (see set_claude_local_knobs).
         return {
             "ANTHROPIC_BASE_URL": base,
             "ANTHROPIC_MODEL": model,
@@ -483,7 +536,8 @@ def diff_env(old: dict, new: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Claude CLI settings (~/.claude/settings.json) - zen key injection
+# Claude CLI settings (~/.claude/settings.json) - zen key injection +
+# local-model token knobs
 # ---------------------------------------------------------------------------
 
 def claude_settings_env() -> dict:
@@ -558,6 +612,107 @@ def inject_zen_key(key: str | None) -> bool:
     CLAUDE_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
     write_json(CLAUDE_SETTINGS, doc)
     return True
+
+
+# ---------------------------------------------------------------------------
+# Local-model token knobs (claude-local preset)
+#
+# Claude Code caps output at 32k and kirocrew budgets an unknown model 1M
+# context, so a local model needs two explicit caps:
+#   CLAUDE_CODE_MAX_CONTEXT_TOKENS  the server's real context window
+#   CLAUDE_CODE_MAX_OUTPUT_TOKENS   a sane max generation length
+# Both names end in TOKENS, which Kiro Crew's agent.env credential filter
+# (sections_agent_env.AGENT_ENV_CREDENTIAL_CLASS) refuses - they would be
+# silently dropped at gateway load. The Claude CLI/SDK applies the `env`
+# block of ~/.claude/settings.json to the spawned process, and that file is
+# not subject to the agent.env filter, so the app owns these two keys there
+# (same backup/restore treatment as the zen key).
+# ---------------------------------------------------------------------------
+
+CLAUDE_LOCAL_KNOB_NAMES = (
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+)
+
+
+def claude_local_knobs_written() -> dict:
+    """The knob values the app last wrote (empty dict = we own nothing)."""
+    doc = read_json(CLAUDE_LOCAL_KNOBS_STATE)
+    return doc if isinstance(doc, dict) else {}
+
+
+def set_claude_local_knobs(context: str, max_output: str) -> bool:
+    """Merge the two token knobs into the Claude CLI settings env block."""
+    doc = read_json(CLAUDE_SETTINGS)
+    if not isinstance(doc, dict):
+        doc = {}
+    env = doc.get("env")
+    if not isinstance(env, dict):
+        env = {}
+    changed = False
+    for name, value in (
+        ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", context),
+        ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", max_output),
+    ):
+        if env.get(name) != value:
+            env[name] = value
+            changed = True
+    if not changed:
+        return False
+    doc["env"] = env
+    CLAUDE_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    write_json(CLAUDE_SETTINGS, doc)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write(
+        CLAUDE_LOCAL_KNOBS_STATE,
+        json.dumps(
+            {
+                "CLAUDE_CODE_MAX_CONTEXT_TOKENS": context,
+                "CLAUDE_CODE_MAX_OUTPUT_TOKENS": max_output,
+            }
+        ).encode("utf-8"),
+    )
+    return True
+
+
+def clear_claude_local_knobs() -> bool:
+    """Remove the knobs, but only when they still carry the values we wrote.
+
+    A user-managed value (different content) is left untouched, mirroring
+    the zen-key removal policy.
+    """
+    written = claude_local_knobs_written()
+    if not written:
+        return False
+    doc = read_json(CLAUDE_SETTINGS)
+    if not isinstance(doc, dict):
+        return False
+    env = doc.get("env")
+    if not isinstance(env, dict):
+        return False
+    changed = False
+    for name in CLAUDE_LOCAL_KNOB_NAMES:
+        value = written.get(name)
+        if value is not None and env.get(name) == value:
+            env.pop(name, None)
+            changed = True
+    if not changed:
+        return False
+    doc["env"] = env
+    write_json(CLAUDE_SETTINGS, doc)
+    try:
+        CLAUDE_LOCAL_KNOBS_STATE.unlink()
+    except OSError:
+        pass
+    return True
+
+
+def claude_local_knobs_state() -> dict:
+    """Read-only view of the knobs for /api/state."""
+    env = claude_settings_env()
+    return {
+        name: env.get(name) for name in CLAUDE_LOCAL_KNOB_NAMES
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -802,6 +957,36 @@ def ensure_provider_model(model: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# model_windows.json - per-model context-window budget
+#
+# kirocrew budgets an unlisted model with the "auto" entry (a 1M ceiling),
+# which overflows a local server's real window and surfaces as
+# max_output_tokens / context-window errors. The claude-local preset writes
+# the model's true window here, under the same sidecar-locked, atomic,
+# backup-aware discipline as every other file this app touches.
+# ---------------------------------------------------------------------------
+
+def set_model_window(model: str, window: int) -> bool:
+    """Set the context window kirocrew budgets for *model*. True when changed."""
+    doc = read_json(MODEL_WINDOWS)
+    if not isinstance(doc, dict):
+        doc = {}
+    if doc.get(model) == window:
+        return False
+    doc[model] = window
+    write_json(MODEL_WINDOWS, doc)
+    return True
+
+
+def model_window_of(model: str) -> int | None:
+    doc = read_json(MODEL_WINDOWS)
+    if not isinstance(doc, dict):
+        return None
+    v = doc.get(model)
+    return v if isinstance(v, int) else None
+
+
+# ---------------------------------------------------------------------------
 # Health checks
 # ---------------------------------------------------------------------------
 
@@ -946,6 +1131,12 @@ def build_state() -> dict:
             "claude_cli": {"found": bool(claude), "path": claude},
             "aws": aws_profile_info(),
             "opencode": opencode,
+            "local_knobs": {
+                **claude_local_knobs_state(),
+                "model_window": model_window_of(
+                    env.get("ANTHROPIC_MODEL") or DEFAULTS["local_model"]
+                ),
+            },
             "zen_key": {
                 "stored": zen_stored,
                 "in_opencode_json": zen_prov["has_api_key"],
@@ -975,7 +1166,8 @@ def compute_target(preset: str, options: dict) -> dict:
         raise ValueError("agent.env entries refused by Kiro Crew policy: "
                          + "; ".join(refusals))
 
-    agent = dict(current_agent_block())
+    old_agent = current_agent_block()
+    agent = dict(old_agent)
     for k, v in PRESETS[preset]["agent"].items():
         agent[k] = v
     if new_env:
@@ -1000,14 +1192,67 @@ def compute_target(preset: str, options: dict) -> dict:
             f"model {zen_model!r}) into {OPENCODE_JSON} and set its top-level "
             f"model to 'zen/{zen_model}'"
         )
+    # -- claude-local: token caps (settings.json env) + window budget -----
+    settings_env = None
+    clear_knobs = False
+    model_window = None
     if preset == "claude-local":
         model = new_env.get("ANTHROPIC_MODEL", "")
         if model and ensure_will_register(model):
             side_effects.append(f"register custom model {model!r} in provider_models.json")
+        context = str((options or {}).get("context") or DEFAULTS["local_context"])
+        max_output = str((options or {}).get("max_output") or DEFAULTS["local_max_output"])
+        try:
+            context_i, max_output_i = int(context), int(max_output)
+        except (TypeError, ValueError):
+            raise ValueError("context / max_output must be integers")
+        if context_i <= 0 or max_output_i <= 0:
+            raise ValueError("context / max_output must be positive")
+        if model and model_window_of(model) != context_i:
+            model_window = {"model": model, "window": context_i}
+            auto = (read_json(MODEL_WINDOWS) or {}).get("auto")
+            suffix = (
+                f" (the 'auto' budget is {auto} and would overflow the local server)"
+                if isinstance(auto, int) and auto > context_i else ""
+            )
+            side_effects.append(
+                f"set {model!r} context window to {context_i} in model_windows.json"
+                + suffix
+            )
+        settings_env = {
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS": context,
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": max_output,
+        }
+        side_effects.append(
+            f"set CLAUDE_CODE_MAX_CONTEXT_TOKENS={context} / "
+            f"CLAUDE_CODE_MAX_OUTPUT_TOKENS={max_output} in the "
+            f"~/.claude/settings.json env block (agent.env refuses "
+            f"TOKENS-suffixed names, so the caps ride there)"
+        )
+    elif claude_local_knobs_written():
+        # Switching away from the local preset: drop the caps WE wrote so a
+        # cloud model is not silently limited by the local server's window.
+        clear_knobs = True
+        side_effects.append(
+            "remove the app-written CLAUDE_CODE_MAX_*_TOKENS keys from the "
+            "~/.claude/settings.json env block"
+        )
+
     if preset == "kiro-default" and load_zen_key():
         side_effects.append(
             "keep the stored OpenCode Zen key (re-switching back needs no re-entry)"
         )
+
+    # A gateway restart is needed whenever something a RUNNING ACP process
+    # inherited changes: the agent.env map, the Claude-settings caps, or the
+    # model's window budget. The rest of config.json hot-reloads in ~2 s, but
+    # env + these files are read at gateway / ACP spawn time.
+    old_env = old_agent.get("env") if isinstance(old_agent.get("env"), dict) else {}
+    env_diff = diff_env(old_env, new_env)
+    restart_required = bool(
+        env_diff["added"] or env_diff["removed"] or env_diff["changed"]
+        or settings_env or clear_knobs or model_window
+    )
 
     return {
         "preset": preset,
@@ -1015,6 +1260,10 @@ def compute_target(preset: str, options: dict) -> dict:
         "env": new_env,
         "zen_key": zen_key,
         "side_effects": side_effects,
+        "settings_env": settings_env,
+        "clear_claude_knobs": clear_knobs,
+        "model_window": model_window,
+        "restart_required": restart_required,
     }
 
 
@@ -1035,14 +1284,16 @@ def apply_switch(preset: str, options: dict) -> dict:
     # Legacy migration: older app versions injected ANTHROPIC_AUTH_TOKEN
     # into the Claude CLI settings; back that file up when we may clean it.
     legacy_token = "ANTHROPIC_AUTH_TOKEN" in claude_settings_env()
-    touch_claude = legacy_token and (
-        plan["zen_key"] is not None or load_zen_key() is not None
-    )
+    touch_claude = (
+        legacy_token and (plan["zen_key"] is not None or load_zen_key() is not None)
+    ) or plan["settings_env"] is not None or plan["clear_claude_knobs"]
     touch_opencode = preset == "opencode-zen"
+    touch_model_windows = plan["model_window"] is not None
     entry = make_backup(
         preset,
         touch_claude_settings=touch_claude,
         touch_opencode=touch_opencode,
+        touch_model_windows=touch_model_windows,
     )
 
     # 1) config.json under the shared sidecar lock
@@ -1073,6 +1324,35 @@ def apply_switch(preset: str, options: dict) -> dict:
         if model:
             ensure_provider_model(model)
 
+    # 5) claude-local: token caps in the Claude CLI settings env block
+    #    (agent.env refuses TOKENS-suffixed names, so they ride here)
+    if plan["settings_env"]:
+        set_claude_local_knobs(
+            plan["settings_env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"],
+            plan["settings_env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"],
+        )
+    if plan["clear_claude_knobs"]:
+        clear_claude_local_knobs()
+
+    # 6) claude-local: the model's context-window budget
+    if plan["model_window"]:
+        set_model_window(plan["model_window"]["model"], plan["model_window"]["window"])
+
+    if plan["restart_required"]:
+        note = (
+            "written under the shared config lock. A GATEWAY RESTART is "
+            "required for this switch: quit and reopen KiroCrew (the desktop "
+            "app respawns the gateway within ~1 min if it ever stops "
+            "responding). Running sessions keep their current backend until "
+            "then."
+        )
+    else:
+        note = (
+            "written under the shared config lock; the gateway hot-reloads "
+            "within ~2 s - no restart needed. Running agent sessions pick "
+            "the new backend up at their next session start."
+        )
+
     return {
         "ok": True,
         "preset": preset,
@@ -1086,9 +1366,9 @@ def apply_switch(preset: str, options: dict) -> dict:
         },
         "side_effects": plan["side_effects"],
         "backup": entry,
-        "note": "written under the shared config lock; the gateway hot-reloads "
-                "within ~2 s - no restart needed. Running agent sessions pick "
-                "the new backend up at their next session start.",
+        "restart_required": plan["restart_required"],
+        "model_window": plan["model_window"],
+        "note": note,
     }
 
 
@@ -1195,6 +1475,9 @@ class Handler(BaseHTTPRequestHandler):
                     "env": diff_env(old_env, plan["env"]),
                 },
                 "side_effects": plan["side_effects"],
+                "settings_env": plan["settings_env"],
+                "model_window": plan["model_window"],
+                "restart_required": plan["restart_required"],
             })
         if path == "/api/apply":
             preset = body.get("preset")

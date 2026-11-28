@@ -288,6 +288,8 @@ const PRESET_META = {
     options: [
       { key: "base_url", label: "Base URL", type: "text", hint: "OpenAI-compatible endpoint" },
       { key: "model", label: "Model", type: "text", hint: "e.g. qwen/qwen3.8-27b" },
+      { key: "context", label: "Context window", type: "text", hint: "CLAUDE_CODE_MAX_CONTEXT_TOKENS - the server's real window (131072)" },
+      { key: "max_output", label: "Max output", type: "text", hint: "CLAUDE_CODE_MAX_OUTPUT_TOKENS - max generation (16384)" },
     ],
   },
   "claude-aws": {
@@ -351,10 +353,13 @@ export default function SISwitchBackendApp() {
     setOpts((prev) => {
       const env = (state.agent && state.agent.env) || {}
       const next = { ...prev }
+      const lk = checks.local_knobs || {}
       if (!next["claude-local"])
         next["claude-local"] = {
           base_url: env.ANTHROPIC_BASE_URL || (checks.ninfer && checks.ninfer.url) || "http://127.0.0.1:1234",
           model: env.ANTHROPIC_MODEL || "qwen/qwen3.8-27b",
+          context: lk.CLAUDE_CODE_MAX_CONTEXT_TOKENS || "131072",
+          max_output: lk.CLAUDE_CODE_MAX_OUTPUT_TOKENS || "16384",
         }
       if (!next["claude-aws"])
         next["claude-aws"] = {
@@ -398,7 +403,14 @@ export default function SISwitchBackendApp() {
     setFlashId(id)
     try {
       const res = await applySwitch(id, opts[id] || {})
-      setResult({ ok: true, msg: res.note, backup: res.backup })
+      setResult({
+        ok: true,
+        msg: res.note,
+        backup: res.backup,
+        restart: res.restart_required
+          ? "restart KiroCrew to activate (quit and reopen) - the new agent env / token caps are read at gateway spawn; a wedged gateway auto-respawns within ~1 min"
+          : null,
+      })
       setSelected(null)
       await refresh()
     } catch (e) {
@@ -546,6 +558,12 @@ export default function SISwitchBackendApp() {
             "div",
             { style: { flex: 1 } },
             result.msg,
+            result.restart &&
+              h(
+                "div",
+                { style: { color: "#fbbf24", marginTop: 4, fontWeight: 600 } },
+                result.restart
+              ),
             result.backup &&
               h(
                 "div",
@@ -839,8 +857,10 @@ export default function SISwitchBackendApp() {
             ),
             h(
               "div",
-              { style: { fontSize: 11, color: "#64748b", alignSelf: "center" } },
-              "writes config.json under the shared lock · auto-backup · gateway hot-reloads in ~2 s"
+              { style: { fontSize: 11, color: preview && preview.ok && preview.restart_required ? "#fbbf24" : "#64748b", alignSelf: "center" } },
+              preview && preview.ok && preview.restart_required
+                ? "writes under the shared lock · auto-backup · gateway restart required after applying"
+                : "writes config.json under the shared lock · auto-backup · gateway hot-reloads in ~2 s"
             )
           )
         ),
@@ -898,7 +918,7 @@ export default function SISwitchBackendApp() {
 
 function dkey(presetId, optKey) {
   const map = {
-    "claude-local": { base_url: "ninfer_url", model: "local_model" },
+    "claude-local": { base_url: "ninfer_url", model: "local_model", context: "local_context", max_output: "local_max_output" },
     "claude-aws": { region: "aws_region", profile: "aws_profile", model: "bedrock_model" },
     "opencode-zen": { model: "zen_model" },
   }
@@ -1080,10 +1100,15 @@ function presetReadiness(id, checks) {
   switch (id) {
     case "kiro-default":
       return { level: "ok", note: null }
-    case "claude-local":
-      return checks.ninfer && checks.ninfer.online
+    case "claude-local": {
+      const n = checks.ninfer
+      return n && n.online
         ? { level: "ok", note: null }
-        : { level: "warn", note: "ninfer is offline — the local backend won't respond until it's up" }
+        : {
+            level: "warn",
+            note: `local inference server is offline${n && n.url ? ` (${n.url})` : ""} — the local backend won't respond until it's up`,
+          }
+    }
     case "claude-aws":
       return checks.aws && checks.aws.credentials_file
         ? { level: "ok", note: null }
