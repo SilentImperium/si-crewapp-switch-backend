@@ -11,7 +11,7 @@ Switches Kiro Crew's agent ACP backend - the ``agent`` block of
                      gateway, via the ``zen`` provider in opencode's own
                      settings file (``~/.config/opencode/opencode.json``)
 
-The Kiro Crew gateway reverse-proxies ``/apps/si-switch-backend/api/*`` to
+The Kiro Crew gateway reverse-proxies ``/apps/si-crewapp-switch-backend/api/*`` to
 this server; the UI talks to the gateway, and the gateway signs every proxied
 request with an HMAC. This backend is a plain, dependency-free
 ``http.server`` (stdlib only).
@@ -86,7 +86,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_NAME = "si-switch-backend"
+APP_NAME = "si-crewapp-switch-backend"
 APP_VERSION = "0.1.0"
 
 # ---------------------------------------------------------------------------
@@ -1377,7 +1377,7 @@ def apply_switch(preset: str, options: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "si-switch-backend/" + APP_VERSION
+    server_version = "si-crewapp-switch-backend/" + APP_VERSION
 
     def log_message(self, fmt, *args):  # keep the gateway log quiet
         pass

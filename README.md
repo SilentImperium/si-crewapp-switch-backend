@@ -60,27 +60,27 @@ The app never touches `agent_model_state.json` — the gateway owns it
 ## Install (local directory)
 
 ```powershell
-kirocrew app install D:\dev\silent-imperium-organisation\kirocrew-apps\si-switch-backend
-kirocrew app enable si-switch-backend
+kirocrew app install D:\dev\silent-imperium-organisation\kirocrew-apps\si-crewapp-switch-backend
+kirocrew app enable si-crewapp-switch-backend
 ```
 
 The first enable shows a consent dialog naming what the app receives —
 confirm it to grant trust to this app only. While developing,
-`kirocrew app dev si-switch-backend` toggles dev mode (live reload on
+`kirocrew app dev si-crewapp-switch-backend` toggles dev mode (live reload on
 file change).
 
 ## Where things live
 
-- App data: `~/.kiro/crew/apps/si-switch-backend/data/`
+- App data: `~/.kiro/crew/apps/si-crewapp-switch-backend/data/`
   - `zen.json` — the OpenCode Zen API key (mode 0600), if the Zen preset is in use
   - `backups/` — timestamped `config.json-*.bak` / `claude-settings.json-*.bak`
     / `model-windows.json-*.bak` + `index.json`
   - `claude_local_knobs.json` — the token-cap values the app wrote into
     `~/.claude/settings.json` (so a switch away removes only app-owned keys)
-- Backend stdout: `~/.kiro/crew/apps/si-switch-backend/data/logs/backend.log`
+- Backend stdout: `~/.kiro/crew/apps/si-crewapp-switch-backend/data/logs/backend.log`
 
 Disabling or uninstalling the app keeps this data directory;
-`kirocrew app uninstall si-switch-backend --purge-data` deletes it.
+`kirocrew app uninstall si-crewapp-switch-backend --purge-data` deletes it.
 
 ## Notes & caveats
 
@@ -99,7 +99,7 @@ Disabling or uninstalling the app keeps this data directory;
 
 ## API
 
-All routes are proxied by the gateway under `/apps/si-switch-backend/api/*`:
+All routes are proxied by the gateway under `/apps/si-crewapp-switch-backend/api/*`:
 
 ```
 GET    /health           liveness (open)

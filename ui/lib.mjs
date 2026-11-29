@@ -1,11 +1,11 @@
 // SI Switch Backend - shared UI helpers.
 //
 // Imported by the UI bundle (index.mjs page). All traffic goes to the Kiro
-// Crew gateway at /apps/si-switch-backend/api/* with the dashboard session
+// Crew gateway at /apps/si-crewapp-switch-backend/api/* with the dashboard session
 // cookie; the gateway HMAC-signs and proxies to the app backend. Plain
 // fetch - no host SDK needed.
 
-const APP = "si-switch-backend"
+const APP = "si-crewapp-switch-backend"
 
 export const apiPath = (p) => `/apps/${APP}/api/${p}`
 
