@@ -686,6 +686,18 @@ export default function SISwitchBackendApp() {
           healthChip("zen key", checks.zen_key)
         ),
 
+      // ---- section header above preset cards -------------------------------
+      h(
+        "div",
+        { style: { marginBottom: 6 } },
+        h(sectionTitle, null, h(Zap, { size: 14 }), "backend presets"),
+        h(
+          "div",
+          { style: { fontSize: 11, color: "#64748b", marginTop: -4 } },
+          "click a ready preset to switch the agent backend · atomic writes with automatic backup"
+        )
+      ),
+
       // ---- preset cards (one-click when ready) ---------------------------
       h(
         "div",
